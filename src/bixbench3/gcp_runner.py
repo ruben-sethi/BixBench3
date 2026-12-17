@@ -56,6 +56,20 @@ _SECRET_ENV_PATH = "/dev/shm/bixbench3.env"
 _RUN_SCRIPT_PATH = "/var/lib/bixbench3/run.sh"
 _RUN_STATUS_PATH = "/var/lib/bixbench3/status.json"
 _RUN_SERVICE = "bixbench3-run.service"
+# Ubuntu's unattended-upgrades runs needrestart, which restarts services still
+# using upgraded libraries. A restart stops run.sh, whose exit trap deletes the
+# streamed provider keys, so the restarted run cannot call any model. Run VMs
+# therefore turn off automatic upgrades and exempt the run service from
+# needrestart in case an upgrade starts anyway.
+_APT_TIMERS = ("apt-daily.timer", "apt-daily-upgrade.timer")
+_APT_NO_AUTO_UPGRADE_PATH = "/etc/apt/apt.conf.d/99bixbench3-no-auto-upgrades"
+_APT_NO_AUTO_UPGRADE = (
+    'APT::Periodic::Update-Package-Lists "0";',
+    'APT::Periodic::Unattended-Upgrade "0";',
+)
+_NEEDRESTART_CONF_DIR = "/etc/needrestart/conf.d"
+_NEEDRESTART_OVERRIDE_PATH = f"{_NEEDRESTART_CONF_DIR}/90-bixbench3.conf"
+_NEEDRESTART_OVERRIDE = (r"$nrconf{override_rc}{qr(^bixbench3-run\.service$)} = 0;",)
 _ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 _MODEL_ARG_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*")
 _GCS_URI = re.compile(r"gs://([a-z0-9][a-z0-9._-]{1,221}[a-z0-9])(?:/(.*))?")
@@ -1917,6 +1931,10 @@ chmod -R a+rwX {remote_root}/outputs {remote_root}/broker_logs {remote_root}/bro
 if [ -S /var/run/docker.sock ]; then
   chmod 0666 /var/run/docker.sock
 fi
+systemctl disable --now {" ".join(_APT_TIMERS)}
+printf '%s\\n' {shlex.join(_APT_NO_AUTO_UPGRADE)} > {_APT_NO_AUTO_UPGRADE_PATH}
+mkdir -p {_NEEDRESTART_CONF_DIR}
+printf '%s\\n' {shlex.join(_NEEDRESTART_OVERRIDE)} > {_NEEDRESTART_OVERRIDE_PATH}
 """
 
 
@@ -2061,7 +2079,10 @@ finish_run() {{
 }}
 trap finish_run EXIT
 write_status agent_running running ""
-test -f {_SECRET_ENV_PATH}
+if [ ! -s {_SECRET_ENV_PATH} ]; then
+  echo "bixbench3: {_SECRET_ENV_PATH} is missing; provider keys are streamed once at launch, so a restarted run cannot recover them. Relaunch the task." >&2
+  exit 1
+fi
 export BIXBENCH3_DATA_DIR={shlex.quote(_DATA_MOUNT + "/data")}
 export BIXBENCH3_OUTPUTS_DIR={settings.remote_root}/outputs
 export BIXBENCH3_WORKSPACE_DIR={settings.remote_root}/workspace

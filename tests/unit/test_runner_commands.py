@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import tarfile
 from pathlib import Path
@@ -367,6 +368,7 @@ def test_streamed_remote_scripts_have_valid_shell_syntax(
     )
     scripts = (
         loader_copy_script(task),
+        remote_prepare_script(settings),
         remote_builder_prepare_script(),
         remote_runtime_build_script(
             source_archive_sha256="c" * 64,
@@ -571,6 +573,107 @@ def test_run_vm_preparation_grants_docker_socket_access() -> None:
     script = remote_prepare_script(RuntimeSettings())
 
     assert "chmod 0666 /var/run/docker.sock" in script
+
+
+def _write_prepared_file(destination: str, written: Path) -> str:
+    """Run the prepare-script line that writes `destination`, redirected to `written`."""
+    script = remote_prepare_script(RuntimeSettings())
+    (line,) = [line for line in script.splitlines() if line.endswith(f"> {destination}")]
+    subprocess.run(("bash", "-c", line.replace(destination, str(written))), check=True)
+    return written.read_text(encoding="utf-8")
+
+
+def test_run_vm_preparation_disables_automatic_upgrades(tmp_path: Path) -> None:
+    script = remote_prepare_script(RuntimeSettings())
+
+    assert "systemctl disable --now apt-daily.timer apt-daily-upgrade.timer" in script
+    assert _write_prepared_file(
+        "/etc/apt/apt.conf.d/99bixbench3-no-auto-upgrades",
+        tmp_path / "99bixbench3-no-auto-upgrades",
+    ) == ('APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\n')
+
+
+@pytest.mark.skipif(shutil.which("perl") is None, reason="perl is unavailable")
+def test_run_vm_preparation_exempts_only_the_run_service_from_needrestart(
+    tmp_path: Path,
+) -> None:
+    override = tmp_path / "90-bixbench3.conf"
+    _write_prepared_file("/etc/needrestart/conf.d/90-bixbench3.conf", override)
+    # needrestart loads conf.d files as Perl into %nrconf, then leaves a unit
+    # alone when its name matches an override_rc pattern mapped to 0.
+    checker = r"""
+our %nrconf = (override_rc => {});
+do $ARGV[0];
+die "cannot load override: $@" if $@;
+for my $unit (@ARGV[1 .. $#ARGV]) {
+    my $restart = 1;
+    for my $pattern (keys %{$nrconf{override_rc}}) {
+        if ($unit =~ /$pattern/) { $restart = $nrconf{override_rc}{$pattern}; last; }
+    }
+    print "$unit=", ($restart ? "restart" : "skip"), "\n";
+}
+"""
+    result = subprocess.run(
+        (
+            "perl",
+            "-e",
+            checker,
+            str(override),
+            "bixbench3-run.service",
+            "containerd.service",
+            "old-bixbench3-run.service",
+        ),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+    assert result.stdout.splitlines() == [
+        "bixbench3-run.service=skip",
+        "containerd.service=restart",
+        "old-bixbench3-run.service=restart",
+    ]
+
+
+def test_run_script_stops_when_streamed_keys_are_missing(
+    task: TaskSpec,
+    tmp_path: Path,
+) -> None:
+    runner = GCPRunner(
+        project="example-project",
+        executor=RecordingExecutor(),
+        runs_root=tmp_path,
+        repo_root=tmp_path,
+    )
+    plan = runner.build_run_plan(
+        task=task,
+        model=resolve_model("openai/gpt-5.5", "high"),
+        results_bucket=None,
+    )
+    script = remote_run_script(plan, RuntimeSettings())
+    secret_path = "/dev/shm/bixbench3.env"
+    guard_at = script.index(f"if [ ! -s {secret_path} ]; then")
+    guard = script[guard_at : script.index("\nfi\n", guard_at) + len("\nfi\n")]
+    assert guard_at < script.index(f". {secret_path}")
+
+    streamed = tmp_path / "bixbench3.env"
+    missing = subprocess.run(
+        ("bash", "-c", guard.replace(secret_path, str(streamed))),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    streamed.write_text("OPENAI_API_KEY=example\n", encoding="utf-8")
+    present = subprocess.run(
+        ("bash", "-c", guard.replace(secret_path, str(streamed))),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert missing.returncode == 1
+    assert "Relaunch the task" in missing.stderr
+    assert present.returncode == 0
 
 
 def test_runtime_build_creates_both_private_compose_images() -> None:
